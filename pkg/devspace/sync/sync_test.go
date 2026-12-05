@@ -50,13 +50,72 @@ func createTestSyncClient(testLocalPath string, testCases testCaseList) (*Sync, 
 	return sync, nil
 }
 
+// startTestSync starts downstream and upstream servers around the given sync client
+func startTestSync(t *testing.T, syncClient *Sync, remote string) {
+	// Start the downstream server
+	downClientReader, downClientWriter, _ := os.Pipe()
+	downServerReader, downServerWriter, _ := os.Pipe()
+	t.Cleanup(func() {
+		downClientReader.Close()
+		downClientWriter.Close()
+		downServerReader.Close()
+		downServerWriter.Close()
+	})
+
+	// Build exclude paths
+	excludePaths := []string{}
+	excludePaths = append(excludePaths, syncClient.Options.ExcludePaths...)
+	excludePaths = append(excludePaths, syncClient.Options.DownloadExcludePaths...)
+
+	go func() {
+		err := server.StartDownstreamServer(downServerReader, downClientWriter, &server.DownstreamOptions{
+			RemotePath:   remote,
+			ExcludePaths: excludePaths,
+			ExitOnClose:  false,
+		})
+		if err != nil {
+			panic(err)
+		}
+	}()
+
+	// Start downstream client
+	err := syncClient.InitDownstream(downClientReader, downServerWriter)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start upstream server
+	upClientReader, upClientWriter, _ := os.Pipe()
+	upServerReader, upServerWriter, _ := os.Pipe()
+	t.Cleanup(func() {
+		upClientReader.Close()
+		upClientWriter.Close()
+		upServerReader.Close()
+		upServerWriter.Close()
+	})
+
+	go func() {
+		err := server.StartUpstreamServer(upServerReader, upClientWriter, &server.UpstreamOptions{
+			UploadPath:  remote,
+			ExludePaths: []string{},
+			ExitOnClose: false,
+		})
+		if err != nil {
+			panic(err)
+		}
+	}()
+
+	// Start upstream client
+	err = syncClient.InitUpstream(upClientReader, upServerWriter)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestInitialSync(t *testing.T) {
 	for _, initialSync := range []latest.InitialSyncStrategy{latest.InitialSyncStrategyPreferLocal, latest.InitialSyncStrategyMirrorLocal} {
 		t.Log("InitialSyncStrategy: " + initialSync)
 		remote, local, outside := initTestDirs(t)
-		defer os.RemoveAll(remote)
-		defer os.RemoveAll(local)
-		defer os.RemoveAll(outside)
 
 		filesToCheck, foldersToCheck := makeBasicTestCases()
 		if initialSync == latest.InitialSyncStrategyMirrorLocal {
@@ -76,64 +135,7 @@ func TestInitialSync(t *testing.T) {
 		syncClient.Options.DownstreamLimit = 1024
 		syncClient.Options.UpstreamLimit = 512
 
-		// Start the downstream server
-		downClientReader, downClientWriter, _ := os.Pipe()
-		downServerReader, downServerWriter, _ := os.Pipe()
-		defer downClientReader.Close()
-		defer downClientWriter.Close()
-		defer downServerReader.Close()
-		defer downServerWriter.Close()
-
-		t.Logf("Exclude paths: %#+v", syncClient.Options.ExcludePaths)
-		t.Logf("Upload Exclude paths: %#+v", syncClient.Options.UploadExcludePaths)
-		t.Logf("Download Exclude paths: %#+v", syncClient.Options.DownloadExcludePaths)
-
-		// Build exclude paths
-		excludePaths := []string{}
-		excludePaths = append(excludePaths, syncClient.Options.ExcludePaths...)
-		excludePaths = append(excludePaths, syncClient.Options.DownloadExcludePaths...)
-
-		go func() {
-			err := server.StartDownstreamServer(downServerReader, downClientWriter, &server.DownstreamOptions{
-				RemotePath:   remote,
-				ExcludePaths: excludePaths,
-				ExitOnClose:  false,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}()
-
-		// Start downstream client
-		err = syncClient.InitDownstream(downClientReader, downServerWriter)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Start upstream server
-		upClientReader, upClientWriter, _ := os.Pipe()
-		upServerReader, upServerWriter, _ := os.Pipe()
-		defer upClientReader.Close()
-		defer upClientWriter.Close()
-		defer upServerReader.Close()
-		defer upServerWriter.Close()
-
-		go func() {
-			err := server.StartUpstreamServer(upServerReader, upClientWriter, &server.UpstreamOptions{
-				UploadPath:  remote,
-				ExludePaths: []string{},
-				ExitOnClose: false,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}()
-
-		// Start upstream client
-		err = syncClient.InitUpstream(upClientReader, upServerWriter)
-		if err != nil {
-			t.Fatal(err)
-		}
+		startTestSync(t, syncClient, remote)
 
 		// Create test landscape
 		err = createTestFilesAndFolders(local, remote, outside, filesToCheck, foldersToCheck)
@@ -752,5 +754,171 @@ func TestRemoveDirInFileMap(t *testing.T) {
 
 	if len(sync.fileIndex.fileMap) != 1 {
 		t.Fatal("Remove dir in file map failed!")
+	}
+}
+
+// TestInitialSyncConflict tests the documented conflict resolution of every initial sync
+// strategy when a file exists on both sides with different content, for both mtime orderings.
+// Documented semantics (docs/pages/configuration/dev/connections/file-sync.mdx):
+//   - mirrorLocal / preferLocal: prefer the local file
+//   - mirrorRemote / preferRemote: prefer the container file, regardless of mtimes
+//   - preferNewest: prefer the newer file
+//   - keepAll: keep both, local file stays untouched
+func TestInitialSyncConflict(t *testing.T) {
+	localNewerTime := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	remoteNewerTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	const localContent = "local"
+	const remoteContent = "remote"
+
+	strategies := []latest.InitialSyncStrategy{
+		latest.InitialSyncStrategyMirrorLocal,
+		latest.InitialSyncStrategyPreferLocal,
+		latest.InitialSyncStrategyMirrorRemote,
+		latest.InitialSyncStrategyPreferRemote,
+		latest.InitialSyncStrategyPreferNewest,
+		latest.InitialSyncStrategyKeepAll,
+	}
+
+	for _, strategy := range strategies {
+		for _, tc := range []struct {
+			name        string
+			localMtime  time.Time
+			remoteMtime time.Time
+		}{
+			{"local_newer", localNewerTime, remoteNewerTime},
+			{"remote_newer", remoteNewerTime, localNewerTime},
+		} {
+			t.Run(string(strategy)+"/"+tc.name, func(t *testing.T) {
+				remote, local, _ := initTestDirs(t)
+
+				localConflict := filepath.Join(local, "conflict.txt")
+				remoteConflict := filepath.Join(remote, "conflict.txt")
+				localOnly := filepath.Join(local, "localOnly.txt")
+				remoteOnly := filepath.Join(remote, "remoteOnly.txt")
+
+				writeTestFileWithMtime(t, localConflict, localContent, tc.localMtime)
+				writeTestFileWithMtime(t, remoteConflict, remoteContent, tc.remoteMtime)
+				writeTestFileWithMtime(t, localOnly, localContent, tc.localMtime)
+				writeTestFileWithMtime(t, remoteOnly, remoteContent, tc.remoteMtime)
+
+				syncClient, err := createTestSyncClient(local, testCaseList{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer syncClient.Stop(nil)
+				syncClient.Options.InitialSync = strategy
+
+				startTestSync(t, syncClient, remote)
+				go syncClient.startUpstream()
+
+				err = syncClient.initialSync(nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Which side wins the conflict locally and remotely
+				preferLocal := strategy == latest.InitialSyncStrategyMirrorLocal ||
+					strategy == latest.InitialSyncStrategyPreferLocal
+				preferRemote := strategy == latest.InitialSyncStrategyMirrorRemote ||
+					strategy == latest.InitialSyncStrategyPreferRemote
+				mirrorLocal := strategy == latest.InitialSyncStrategyMirrorLocal
+				mirrorRemote := strategy == latest.InitialSyncStrategyMirrorRemote
+				localIsNewer := tc.localMtime.After(tc.remoteMtime)
+
+				var expectedLocalContent, expectedRemoteContent string
+				switch {
+				case preferLocal:
+					expectedLocalContent, expectedRemoteContent = localContent, localContent
+				case preferRemote:
+					expectedLocalContent, expectedRemoteContent = remoteContent, remoteContent
+				case strategy == latest.InitialSyncStrategyPreferNewest:
+					if localIsNewer {
+						expectedLocalContent, expectedRemoteContent = localContent, localContent
+					} else {
+						expectedLocalContent, expectedRemoteContent = remoteContent, remoteContent
+					}
+				default: // keepAll
+					expectedLocalContent, expectedRemoteContent = localContent, remoteContent
+				}
+
+				assertTestFileContent(t, localConflict, expectedLocalContent)
+
+				// local-only files are deleted only by mirrorRemote
+				assertTestFileExistence(t, localOnly, !mirrorRemote)
+
+				// Uploads are applied asynchronously by the upstream, so poll for the remote state
+				checkTestFileContentEventually(t, remoteConflict, expectedRemoteContent, 10*time.Second)
+
+				// remote-only files are deleted only by mirrorLocal
+				checkTestFileExistenceEventually(t, filepath.Join(local, "remoteOnly.txt"), !mirrorLocal, 10*time.Second)
+				checkTestFileExistenceEventually(t, remoteOnly, !mirrorLocal, 10*time.Second)
+				checkTestFileExistenceEventually(t, filepath.Join(remote, "localOnly.txt"), !mirrorRemote, 10*time.Second)
+			})
+		}
+	}
+}
+
+func writeTestFileWithMtime(t *testing.T, path string, content string, mtime time.Time) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertTestFileContent(t *testing.T, path string, expected string) {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != expected {
+		t.Fatalf("unexpected content of %s: expected %q, got %q", path, expected, string(content))
+	}
+}
+
+func assertTestFileExistence(t *testing.T, path string, shouldExist bool) {
+	t.Helper()
+	_, err := os.Stat(path)
+	if shouldExist && err != nil {
+		t.Fatalf("expected %s to exist: %v", path, err)
+	} else if !shouldExist && err == nil {
+		t.Fatalf("expected %s to not exist", path)
+	}
+}
+
+func checkTestFileContentEventually(t *testing.T, path string, expected string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		content, err := os.ReadFile(path)
+		if err == nil && string(content) == expected {
+			return
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				t.Fatalf("expected %s to contain %q, but reading it failed: %v", path, expected, err)
+			}
+			t.Fatalf("unexpected content of %s: expected %q, got %q", path, expected, string(content))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func checkTestFileExistenceEventually(t *testing.T, path string, shouldExist bool, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		_, err := os.Stat(path)
+		if (err == nil) == shouldExist {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected existence of %s to be %v", path, shouldExist)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }
