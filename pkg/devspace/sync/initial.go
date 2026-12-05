@@ -132,6 +132,11 @@ func (i *initialSyncer) Run(remoteState map[string]*FileInformation, localState 
 
 		// Download local if not mirror local
 		if len(download) > 0 {
+			// Remote preference strategies resolve conflicts by preferring the container file,
+			// so a newer local file must be overwritten as well (initial sync only, later
+			// downloads keep protecting newer local files via the unarchiver's mtime check)
+			forceDownload := i.o.Strategy == latest.InitialSyncStrategyMirrorRemote || i.o.Strategy == latest.InitialSyncStrategyPreferRemote
+
 			if i.o.Strategy == latest.InitialSyncStrategyMirrorLocal {
 				// only apply the ones that match the upstream ignore matcher
 				remoteChanges := make([]*remote.Change, 0, len(download))
@@ -168,7 +173,7 @@ func (i *initialSyncer) Run(remoteState map[string]*FileInformation, localState 
 					})
 				}
 
-				err = i.o.ApplyLocal(remoteChanges, false)
+				err = i.o.ApplyLocal(remoteChanges, forceDownload)
 				if err != nil {
 					return errors.Wrap(err, "apply changes")
 				}

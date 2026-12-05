@@ -253,7 +253,7 @@ func (d *downstream) applyChanges(changes []*remote.Change, force bool) error {
 	// Extract downloaded archive
 	if len(download) > 0 {
 		for i := 0; i < syncRetries; i++ {
-			err := d.initDownload(download)
+			err := d.initDownload(download, force)
 			if err == nil {
 				break
 			} else if i+1 >= syncRetries {
@@ -287,7 +287,7 @@ func (d *downstream) updateDownloadChanges(download []*remote.Change) []*remote.
 	return newChanges
 }
 
-func (d *downstream) initDownload(download []*remote.Change) error {
+func (d *downstream) initDownload(download []*remote.Change, force bool) error {
 	reader, writer := io.Pipe()
 
 	defer reader.Close()
@@ -297,6 +297,10 @@ func (d *downstream) initDownload(download []*remote.Change) error {
 	go func() {
 		errorChan <- d.downloadFiles(writer, download)
 	}()
+
+	// force also overrides the unarchiver's newer-local-mtime check, so that
+	// remote preference strategies can overwrite conflicting local files
+	d.unarchiver.forceOverride = force
 
 	// Untaring all downloaded files to the right location
 	// this can be a lengthy process when we downloaded a lot of files
