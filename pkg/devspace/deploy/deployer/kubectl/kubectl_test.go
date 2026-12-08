@@ -21,7 +21,50 @@ import (
 
 	yaml "gopkg.in/yaml.v3"
 	"gotest.tools/assert"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
+
+func TestUseClientContext(t *testing.T) {
+	tests := []struct {
+		name        string
+		kubeconfig  string
+		kubeContext string
+		contexts    map[string]*clientcmdapi.Context
+		want        string
+	}{
+		{
+			name:        "in-cluster context missing from kubeconfig",
+			kubeconfig:  "",
+			kubeContext: "incluster",
+			contexts:    nil,
+			want:        "",
+		},
+		{
+			name:        "client context exists in kubeconfig",
+			kubeconfig:  "other",
+			kubeContext: "staging",
+			contexts:    map[string]*clientcmdapi.Context{"staging": {}},
+			want:        "staging",
+		},
+		{
+			name:        "empty client context",
+			kubeconfig:  "other",
+			kubeContext: "",
+			contexts:    map[string]*clientcmdapi.Context{"other": {}},
+			want:        "other",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &clientcmdapi.Config{CurrentContext: tc.kubeconfig, Contexts: tc.contexts}
+			useClientContext(config, tc.kubeContext)
+			if config.CurrentContext != tc.want {
+				t.Errorf("current context = %q, want %q", config.CurrentContext, tc.want)
+			}
+		})
+	}
+}
 
 type newTestCase struct {
 	name         string

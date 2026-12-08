@@ -24,6 +24,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/tools/clientcmd/api"
 	"mvdan.cc/sh/v3/expand"
 	jsonyaml "sigs.k8s.io/yaml"
 )
@@ -332,13 +333,23 @@ func (d *DeployConfig) buildManifests(ctx devspacecontext.Context, manifest stri
 	// kubectl reads the current context from the kubeconfig it is given, so
 	// point it at the context this client was created with; otherwise
 	// --kube-context is ignored and the kubeconfig's own context is queried.
-	copied.CurrentContext = ctx.KubeClient().CurrentContext()
+	useClientContext(copied, ctx.KubeClient().CurrentContext())
 	for key := range copied.Contexts {
 		copied.Contexts[key].Namespace = d.Namespace
 	}
 
 	// Build with kubectl
 	return NewKubectlBuilder(d.CmdPath, d.DeploymentConfig, *copied).Build(ctx.Context(), ctx.Environ(), ctx.WorkingDir(), manifest)
+}
+
+// useClientContext points the kubeconfig at the context the client was created
+// with, but only when the config actually defines it: an in-cluster client
+// reports "incluster", which the on-disk kubeconfig does not contain, and
+// kubectl fails to load a config whose current context is missing.
+func useClientContext(config *api.Config, kubeContext string) {
+	if kubeContext != "" && config.Contexts[kubeContext] != nil {
+		config.CurrentContext = kubeContext
+	}
 }
 
 func (d *DeployConfig) isKustomizeInstalled(ctx context.Context, dir, path string) bool {
