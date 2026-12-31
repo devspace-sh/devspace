@@ -10,6 +10,12 @@ import (
 	"gotest.tools/assert"
 )
 
+func TestParseCommandLineLeadingWhitespace(t *testing.T) {
+	args, err := ParseCommandLine(" --debug")
+	assert.NilError(t, err)
+	assert.DeepEqual(t, args, []string{"--debug"})
+}
+
 func Test_ApplyExtraFlagsWithEmpty(t *testing.T) {
 	mycmd := cobra.Command{}
 	flags, err := ApplyExtraFlags(&mycmd, []string{}, false)
