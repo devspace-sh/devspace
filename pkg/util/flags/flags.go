@@ -60,7 +60,7 @@ func ParseCommandLine(command string) ([]string, error) {
 	state := "start"
 	current := ""
 	quote := "\""
-	escapeNext := true
+	escapeNext := false
 	for i := 0; i < len(command); i++ {
 		c := command[i]
 
